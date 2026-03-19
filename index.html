@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0d14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="健康管理">
+<meta name="description" content="AI 食物熱量分析與每日喝水追蹤">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>健康管理</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;600;700;800&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #0a0d14; overscroll-behavior: none; }
+  body { font-family: 'Noto Sans TC', system-ui, sans-serif; -webkit-tap-highlight-color: transparent; }
+  input { outline: none; -webkit-appearance: none; }
+  button { -webkit-tap-highlight-color: transparent; }
+  ::-webkit-scrollbar { display: none; }
+
+  /* PWA install banner */
+  #install-banner {
+    display: none;
+    position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
+    background: linear-gradient(135deg, rgba(126,232,162,.95), rgba(91,201,138,.95));
+    backdropFilter: blur(20px);
+    padding: 14px 20px;
+    flex-direction: row; align-items: center; justify-content: space-between;
+    box-shadow: 0 4px 24px rgba(0,0,0,.4);
+  }
+  #install-banner.show { display: flex; }
+  #install-banner .text { color: #0a1a0f; font-weight: 600; font-size: 13px; flex: 1; }
+  #install-banner .text span { font-size: 11px; font-weight: 400; display: block; opacity: .7; margin-top: 2px; }
+  #install-btn {
+    background: #0a1a0f; color: #7EE8A2; border: none; padding: 8px 16px;
+    border-radius: 20px; font-weight: 700; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  #dismiss-btn {
+    background: none; border: none; color: #0a1a0f; font-size: 20px; cursor: pointer;
+    padding: 4px 8px; opacity: .6; margin-left: 8px;
+  }
+</style>
+</head>
+<body>
+<!-- PWA Install Banner -->
+<div id="install-banner">
+  <div style="font-size:26px; margin-right:12px;">📲</div>
+  <div class="text">
+    安裝健康管理 App
+    <span>加到主畫面，像真正的 App 使用</span>
+  </div>
+  <button id="install-btn">安裝</button>
+  <button id="dismiss-btn">×</button>
+</div>
+
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback } = React;
+
+const API_URL = "https://api.anthropic.com/v1/messages";
+const today = () => new Date().toISOString().slice(0, 10);
+const fmt = (d) => new Date(d).toLocaleDateString("zh-TW", { month: "short", day: "numeric" });
+const fmtTime = () => new Date().toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" });
+const mealLabel = () => {
+  const h = new Date().getHours();
+  if (h < 10) return "早餐";
+  if (h < 14) return "午餐";
+  if (h < 18) return "下午點心";
+  return "晚餐";
+};
+
+const WATER_GOAL = 2000;
+const CALORIE_GOAL = 2000;
+const WATER_OPTIONS = [100, 200, 300, 500];
+
+const load = (key, def) => { try { return JSON.parse(localStorage.getItem(key)) ?? def; } catch { return def; } };
+const save = (key, val) => localStorage.setItem(key, JSON.stringify(val));
+
+async function analyzeFood(base64Img) {
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1000,
+      messages: [{
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: base64Img } },
+          { type: "text", text: `你是專業營養師。請分析這張食物照片並用繁體中文回答。
+回傳純JSON，格式如下（不要加任何 markdown）：
+{"name":"食物名稱","calories":數字,"protein":數字,"carbs":數字,"fat":數字,"description":"簡短描述（20字內）"}
+calories/protein/carbs/fat 單位分別是 kcal / g / g / g，請估計合理數值。` }
+        ]
+      }]
+    })
+  });
+  const data = await res.json();
+  const text = data.content?.map(b => b.text || "").join("") || "";
+  const clean = text.replace(/```json|```/g, "").trim();
+  return JSON.parse(clean);
+}
+
+function Ring({ pct, size = 80, stroke = 8, color, children }) {
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  const dash = Math.min(pct, 1) * circ;
+  return (
+    <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+      <circle cx={size/2} cy={size/2} r={r} fill="none" stroke="rgba(255,255,255,.12)" strokeWidth={stroke} />
+      <circle cx={size/2} cy={size/2} r={r} fill="none" stroke={color} strokeWidth={stroke}
+        strokeDasharray={`${dash} ${circ}`} strokeLinecap="round"
+        style={{ transition: "stroke-dasharray .6s cubic-bezier(.4,0,.2,1)" }} />
+      <foreignObject x={0} y={0} width={size} height={size} style={{ transform: "rotate(90deg)" }}>
+        <div xmlns="http://www.w3.org/1999/xhtml" style={{ width: size, height: size, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          {children}
+        </div>
+      </foreignObject>
+    </svg>
+  );
+}
+
+function TabBar({ tab, setTab }) {
+  const tabs = [
+    { id: "home", icon: "⚡", label: "總覽" },
+    { id: "food", icon: "🍱", label: "飲食" },
+    { id: "water", icon: "💧", label: "喝水" },
+    { id: "stats", icon: "📊", label: "統計" },
+  ];
+  return (
+    <nav style={{
+      position: "fixed", bottom: 0, left: "50%", transform: "translateX(-50%)",
+      width: "100%", maxWidth: 430, background: "rgba(15,15,25,.96)",
+      backdropFilter: "blur(20px)", borderTop: "1px solid rgba(255,255,255,.08)",
+      display: "flex", zIndex: 100,
+      paddingBottom: "calc(env(safe-area-inset-bottom) + 4px)"
+    }}>
+      {tabs.map(t => (
+        <button key={t.id} onClick={() => setTab(t.id)} style={{
+          flex: 1, padding: "10px 0 8px", border: "none", background: "none",
+          cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 3,
+          color: tab === t.id ? "#7EE8A2" : "rgba(255,255,255,.4)",
+          transition: "color .2s"
+        }}>
+          <span style={{ fontSize: 20 }}>{t.icon}</span>
+          <span style={{ fontSize: 11, fontWeight: tab === t.id ? 600 : 400 }}>{t.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function HomeTab({ records, water, setTab }) {
+  const todayRec = records.filter(r => r.date === today());
+  const totalCal = todayRec.reduce((s, r) => s + r.calories, 0);
+  const totalWater = water.filter(w => w.date === today()).reduce((s, w) => s + w.ml, 0);
+  const calPct = totalCal / CALORIE_GOAL;
+  const waterPct = totalWater / WATER_GOAL;
+
+  return (
+    <div style={{ padding: "24px 20px 110px" }}>
+      <div style={{ marginBottom: 28 }}>
+        <p style={{ color: "rgba(255,255,255,.5)", fontSize: 13, marginBottom: 4 }}>
+          {new Date().toLocaleDateString("zh-TW", { year: "numeric", month: "long", day: "numeric", weekday: "long" })}
+        </p>
+        <h1 style={{ fontSize: 26, fontWeight: 700, color: "#fff", lineHeight: 1.2 }}>今日健康總覽</h1>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginBottom: 20 }}>
+        <div style={{ background: "linear-gradient(135deg, rgba(255,160,60,.15), rgba(255,80,80,.1))", border: "1px solid rgba(255,160,60,.25)", borderRadius: 20, padding: "20px 16px", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <Ring pct={calPct} size={88} stroke={8} color={calPct > 1 ? "#FF5252" : "#FFB347"}>
+            <div style={{ textAlign: "center" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>{Math.round(calPct * 100)}%</div>
+            </div>
+          </Ring>
+          <div style={{ textAlign: "center" }}>
+            <div style={{ color: "#FFB347", fontSize: 22, fontWeight: 700 }}>{totalCal}</div>
+            <div style={{ color: "rgba(255,255,255,.5)", fontSize: 11 }}>/ {CALORIE_GOAL} kcal</div>
+            <div style={{ color: "rgba(255,255,255,.7)", fontSize: 12, marginTop: 4 }}>🔥 今日熱量</div>
+          </div>
+        </div>
+
+        <div style={{ background: "linear-gradient(135deg, rgba(100,180,255,.15), rgba(60,120,255,.1))", border: "1px solid rgba(100,180,255,.25)", borderRadius: 20, padding: "20px 16px", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <Ring pct={waterPct} size={88} stroke={8} color={waterPct >= 1 ? "#7EE8A2" : "#64B4FF"}>
+            <div style={{ textAlign: "center" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>{Math.round(waterPct * 100)}%</div>
+            </div>
+          </Ring>
+          <div style={{ textAlign: "center" }}>
+            <div style={{ color: "#64B4FF", fontSize: 22, fontWeight: 700 }}>{totalWater}</div>
+            <div style={{ color: "rgba(255,255,255,.5)", fontSize: 11 }}>/ {WATER_GOAL} ml</div>
+            <div style={{ color: "rgba(255,255,255,.7)", fontSize: 12, marginTop: 4 }}>💧 今日喝水</div>
+          </div>
+        </div>
+      </div>
+
+      {todayRec.length > 0 && (() => {
+        const p = todayRec.reduce((s,r) => s + (r.protein||0), 0);
+        const c = todayRec.reduce((s,r) => s + (r.carbs||0), 0);
+        const f = todayRec.reduce((s,r) => s + (r.fat||0), 0);
+        const total = p + c + f || 1;
+        return (
+          <div style={{ background: "rgba(255,255,255,.05)", borderRadius: 16, padding: "16px 18px", marginBottom: 20 }}>
+            <div style={{ color: "rgba(255,255,255,.7)", fontSize: 12, marginBottom: 10 }}>今日三大營養素</div>
+            <div style={{ display: "flex", height: 8, borderRadius: 99, overflow: "hidden", gap: 2, marginBottom: 10 }}>
+              <div style={{ flex: p, background: "#7EE8A2", borderRadius: 99 }} />
+              <div style={{ flex: c, background: "#FFB347", borderRadius: 99 }} />
+              <div style={{ flex: f, background: "#FF7EB3", borderRadius: 99 }} />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-around" }}>
+              {[["🥩 蛋白質", p, "#7EE8A2"], ["🍚 碳水", c, "#FFB347"], ["🥑 脂肪", f, "#FF7EB3"]].map(([l, v, c]) => (
+                <div key={l} style={{ textAlign: "center" }}>
+                  <div style={{ color: c, fontWeight: 700, fontSize: 15 }}>{Math.round(v)}g</div>
+                  <div style={{ color: "rgba(255,255,255,.45)", fontSize: 11 }}>{l}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
+      <div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <span style={{ color: "rgba(255,255,255,.7)", fontSize: 13 }}>今日飲食記錄</span>
+          <button onClick={() => setTab("food")} style={{ background: "none", border: "none", color: "#7EE8A2", fontSize: 12, cursor: "pointer" }}>查看全部 →</button>
+        </div>
+        {todayRec.length === 0 ? (
+          <div style={{ textAlign: "center", color: "rgba(255,255,255,.3)", padding: "30px 0", fontSize: 14 }}>
+            還沒有記錄，去拍張食物照片吧 📸
+          </div>
+        ) : todayRec.slice(-3).reverse().map(r => (
+          <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 12, background: "rgba(255,255,255,.04)", borderRadius: 14, padding: "12px 14px", marginBottom: 8 }}>
+            {r.thumb && <img src={r.thumb} alt="" style={{ width: 44, height: 44, borderRadius: 10, objectFit: "cover" }} />}
+            {!r.thumb && <div style={{ width: 44, height: 44, borderRadius: 10, background: "rgba(255,179,71,.15)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 22 }}>🍽️</div>}
+            <div style={{ flex: 1 }}>
+              <div style={{ color: "#fff", fontSize: 14, fontWeight: 600 }}>{r.name}</div>
+              <div style={{ color: "rgba(255,255,255,.4)", fontSize: 12 }}>{r.meal} · {r.time}</div>
+            </div>
+            <div style={{ color: "#FFB347", fontWeight: 700, fontSize: 15 }}>{r.calories}<span style={{ fontSize: 10, color: "rgba(255,255,255,.4)", fontWeight: 400 }}>kcal</span></div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function FoodTab({ records, setRecords }) {
+  const [analyzing, setAnalyzing] = useState(false);
+  const [result, setResult] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [error, setError] = useState(null);
+  const [manualCal, setManualCal] = useState("");
+  const [manualName, setManualName] = useState("");
+  const [showManual, setShowManual] = useState(false);
+  const fileRef = useRef();
+
+  const handleFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      const dataUrl = ev.target.result;
+      setPreview(dataUrl);
+      const b64 = dataUrl.split(",")[1];
+      setResult(null); setError(null); setAnalyzing(true);
+      try {
+        const info = await analyzeFood(b64);
+        setResult(info);
+      } catch (err) {
+        setError("AI 分析失敗，請手動輸入或重試");
+      } finally {
+        setAnalyzing(false);
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  };
+
+  const addRecord = (info) => {
+    const rec = { id: Date.now(), date: today(), time: fmtTime(), meal: mealLabel(), thumb: preview, ...info };
+    const updated = [...records, rec];
+    setRecords(updated); save("foodRecords", updated);
+    setResult(null); setPreview(null);
+  };
+
+  const addManual = () => {
+    if (!manualName || !manualCal) return;
+    addRecord({ name: manualName, calories: parseInt(manualCal), protein: 0, carbs: 0, fat: 0, description: "手動記錄" });
+    setManualName(""); setManualCal(""); setShowManual(false);
+  };
+
+  const deleteRecord = (id) => {
+    const updated = records.filter(r => r.id !== id);
+    setRecords(updated); save("foodRecords", updated);
+  };
+
+  const todayRec = records.filter(r => r.date === today());
+
+  return (
+    <div style={{ padding: "24px 20px 110px" }}>
+      <h2 style={{ fontSize: 22, fontWeight: 700, color: "#fff", marginBottom: 20 }}>飲食記錄</h2>
+
+      <div onClick={() => fileRef.current?.click()} style={{
+        background: "linear-gradient(135deg, rgba(126,232,162,.12), rgba(255,179,71,.08))",
+        border: "2px dashed rgba(126,232,162,.4)", borderRadius: 20, padding: "28px 20px",
+        textAlign: "center", cursor: "pointer", marginBottom: 16
+      }}>
+        {preview ? (
+          <img src={preview} alt="" style={{ width: "100%", maxHeight: 200, objectFit: "cover", borderRadius: 12 }} />
+        ) : (
+          <>
+            <div style={{ fontSize: 40, marginBottom: 8 }}>📸</div>
+            <div style={{ color: "#7EE8A2", fontWeight: 600, fontSize: 15 }}>拍攝或上傳食物照片</div>
+            <div style={{ color: "rgba(255,255,255,.4)", fontSize: 12, marginTop: 4 }}>AI 自動分析熱量</div>
+          </>
+        )}
+        <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={handleFile} style={{ display: "none" }} />
+      </div>
+
+      {analyzing && (
+        <div style={{ textAlign: "center", padding: "20px 0", color: "#7EE8A2" }}>
+          <div style={{ fontSize: 28, marginBottom: 8, display: "inline-block", animation: "spin 1s linear infinite" }}>⚙️</div>
+          <div>AI 正在分析食物熱量…</div>
+          <style>{`@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}`}</style>
+        </div>
+      )}
+
+      {error && <div style={{ background: "rgba(255,80,80,.12)", border: "1px solid rgba(255,80,80,.3)", borderRadius: 12, padding: "12px 16px", color: "#FF7EB3", fontSize: 13, marginBottom: 12 }}>{error}</div>}
+
+      {result && (
+        <div style={{ background: "rgba(126,232,162,.08)", border: "1px solid rgba(126,232,162,.3)", borderRadius: 18, padding: "18px", marginBottom: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 12 }}>
+            <div>
+              <div style={{ color: "#fff", fontWeight: 700, fontSize: 17 }}>{result.name}</div>
+              <div style={{ color: "rgba(255,255,255,.5)", fontSize: 12, marginTop: 2 }}>{result.description}</div>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <div style={{ color: "#FFB347", fontSize: 26, fontWeight: 700 }}>{result.calories}</div>
+              <div style={{ color: "rgba(255,255,255,.4)", fontSize: 11 }}>kcal</div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+            {[["蛋白質", result.protein, "#7EE8A2"], ["碳水", result.carbs, "#FFB347"], ["脂肪", result.fat, "#FF7EB3"]].map(([l, v, c]) => (
+              <div key={l} style={{ flex: 1, background: "rgba(255,255,255,.05)", borderRadius: 10, padding: "8px 6px", textAlign: "center" }}>
+                <div style={{ color: c, fontWeight: 700, fontSize: 14 }}>{v}g</div>
+                <div style={{ color: "rgba(255,255,255,.4)", fontSize: 11 }}>{l}</div>
+              </div>
+            ))}
+          </div>
+          <button onClick={() => addRecord(result)} style={{ width: "100%", padding: "12px", background: "linear-gradient(90deg, #7EE8A2, #5BC98A)", border: "none", borderRadius: 12, color: "#0a1a0f", fontWeight: 700, fontSize: 15, cursor: "pointer" }}>✓ 加入今日記錄</button>
+        </div>
+      )}
+
+      <button onClick={() => setShowManual(!showManual)} style={{ width: "100%", padding: "12px", background: "rgba(255,255,255,.06)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 12, color: "rgba(255,255,255,.7)", fontSize: 14, cursor: "pointer", marginBottom: 16 }}>✏️ 手動輸入食物</button>
+
+      {showManual && (
+        <div style={{ background: "rgba(255,255,255,.04)", borderRadius: 16, padding: "16px", marginBottom: 20 }}>
+          <input value={manualName} onChange={e => setManualName(e.target.value)} placeholder="食物名稱" style={{ width: "100%", padding: "10px 14px", background: "rgba(255,255,255,.08)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 10, color: "#fff", fontSize: 14, marginBottom: 10 }} />
+          <input value={manualCal} onChange={e => setManualCal(e.target.value)} placeholder="熱量 (kcal)" type="number" style={{ width: "100%", padding: "10px 14px", background: "rgba(255,255,255,.08)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 10, color: "#fff", fontSize: 14, marginBottom: 10 }} />
+          <button onClick={addManual} style={{ width: "100%", padding: "11px", background: "#7EE8A2", border: "none", borderRadius: 10, color: "#0a1a0f", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>新增記錄</button>
+        </div>
+      )}
+
+      <div style={{ color: "rgba(255,255,255,.5)", fontSize: 12, marginBottom: 10 }}>今日 {todayRec.length} 筆記錄</div>
+      {todayRec.slice().reverse().map(r => (
+        <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 12, background: "rgba(255,255,255,.04)", borderRadius: 14, padding: "12px 14px", marginBottom: 8 }}>
+          {r.thumb ? <img src={r.thumb} alt="" style={{ width: 48, height: 48, borderRadius: 10, objectFit: "cover" }} />
+            : <div style={{ width: 48, height: 48, borderRadius: 10, background: "rgba(255,179,71,.1)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 24 }}>🍽️</div>}
+          <div style={{ flex: 1 }}>
+            <div style={{ color: "#fff", fontSize: 14, fontWeight: 600 }}>{r.name}</div>
+            <div style={{ color: "rgba(255,255,255,.4)", fontSize: 12 }}>{r.meal} · {r.time}</div>
+          </div>
+          <div style={{ color: "#FFB347", fontWeight: 700, fontSize: 15, marginRight: 8 }}>{r.calories}kcal</div>
+          <button onClick={() => deleteRecord(r.id)} style={{ background: "none", border: "none", color: "rgba(255,100,100,.5)", fontSize: 20, cursor: "pointer", padding: "4px" }}>×</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function WaterTab({ water, setWater }) {
+  const todayWater = water.filter(w => w.date === today());
+  const totalMl = todayWater.reduce((s, w) => s + w.ml, 0);
+  const pct = Math.min(totalMl / WATER_GOAL, 1);
+  const cups = Math.floor(totalMl / 250);
+  const filledCups = Math.min(Math.ceil(totalMl / 250), 8);
+
+  const addWater = (ml) => {
+    const updated = [...water, { id: Date.now(), date: today(), time: fmtTime(), ml }];
+    setWater(updated); save("waterRecords", updated);
+  };
+  const deleteWater = (id) => {
+    const updated = water.filter(w => w.id !== id);
+    setWater(updated); save("waterRecords", updated);
+  };
+
+  return (
+    <div style={{ padding: "24px 20px 110px" }}>
+      <h2 style={{ fontSize: 22, fontWeight: 700, color: "#fff", marginBottom: 24 }}>喝水記錄</h2>
+
+      <div style={{ background: "linear-gradient(135deg, rgba(100,180,255,.15), rgba(60,100,200,.1))", border: "1px solid rgba(100,180,255,.2)", borderRadius: 24, padding: "28px 20px", textAlign: "center", marginBottom: 20 }}>
+        <div style={{ fontSize: 56, fontWeight: 800, color: "#64B4FF", lineHeight: 1 }}>{totalMl}</div>
+        <div style={{ color: "rgba(255,255,255,.5)", fontSize: 16, marginBottom: 16 }}>/ {WATER_GOAL} ml</div>
+        <div style={{ background: "rgba(255,255,255,.08)", borderRadius: 99, height: 10, overflow: "hidden", margin: "0 auto", maxWidth: 260 }}>
+          <div style={{ height: "100%", width: `${pct * 100}%`, background: pct >= 1 ? "#7EE8A2" : "linear-gradient(90deg, #4a90e2, #64B4FF)", borderRadius: 99, transition: "width .5s ease" }} />
+        </div>
+        <div style={{ color: pct >= 1 ? "#7EE8A2" : "#64B4FF", fontSize: 13, marginTop: 10 }}>
+          {pct >= 1 ? "🎉 達成今日目標！" : `還差 ${WATER_GOAL - totalMl} ml`}
+        </div>
+        <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 16, flexWrap: "wrap" }}>
+          {Array.from({ length: 8 }, (_, i) => (
+            <div key={i} style={{ fontSize: 22, opacity: i < filledCups ? 1 : 0.2, filter: i < filledCups ? "drop-shadow(0 0 6px #64B4FF)" : "none" }}>🥤</div>
+          ))}
+        </div>
+        <div style={{ color: "rgba(255,255,255,.4)", fontSize: 12, marginTop: 6 }}>已喝 {cups} 杯 (每杯250ml)</div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+        {WATER_OPTIONS.map(ml => (
+          <button key={ml} onClick={() => addWater(ml)} style={{ padding: "14px", background: "rgba(100,180,255,.1)", border: "1px solid rgba(100,180,255,.25)", borderRadius: 14, color: "#64B4FF", fontWeight: 700, fontSize: 16, cursor: "pointer" }}>
+            + {ml} ml
+            <div style={{ fontSize: 11, color: "rgba(255,255,255,.4)", fontWeight: 400, marginTop: 2 }}>
+              {ml <= 150 ? "一口杯" : ml <= 250 ? "小杯" : ml <= 350 ? "中杯" : "大杯"}
+            </div>
+          </button>
+        ))}
+      </div>
+
+      <div style={{ color: "rgba(255,255,255,.5)", fontSize: 12, marginBottom: 10 }}>今日 {todayWater.length} 筆記錄</div>
+      {todayWater.slice().reverse().map(w => (
+        <div key={w.id} style={{ display: "flex", alignItems: "center", gap: 12, background: "rgba(255,255,255,.04)", borderRadius: 12, padding: "10px 14px", marginBottom: 8 }}>
+          <span style={{ fontSize: 22 }}>💧</span>
+          <div style={{ flex: 1 }}>
+            <div style={{ color: "#64B4FF", fontWeight: 600 }}>{w.ml} ml</div>
+            <div style={{ color: "rgba(255,255,255,.4)", fontSize: 12 }}>{w.time}</div>
+          </div>
+          <button onClick={() => deleteWater(w.id)} style={{ background: "none", border: "none", color: "rgba(255,100,100,.5)", fontSize: 20, cursor: "pointer", padding: "4px" }}>×</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StatsTab({ records, water }) {
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(); d.setDate(d.getDate() - (6 - i));
+    return d.toISOString().slice(0, 10);
+  });
+  const calData = days.map(d => ({ date: d, val: records.filter(r => r.date === d).reduce((s, r) => s + r.calories, 0) }));
+  const waterData = days.map(d => ({ date: d, val: water.filter(w => w.date === d).reduce((s, w) => s + w.ml, 0) }));
+  const maxCal = Math.max(...calData.map(d => d.val), CALORIE_GOAL);
+  const maxWater = Math.max(...waterData.map(d => d.val), WATER_GOAL);
+  const avgCal = Math.round(calData.reduce((s, d) => s + d.val, 0) / 7);
+  const avgWater = Math.round(waterData.reduce((s, d) => s + d.val, 0) / 7);
+  const calDays = calData.filter(d => d.val >= CALORIE_GOAL * 0.7 && d.val <= CALORIE_GOAL * 1.3).length;
+  const waterDays = waterData.filter(d => d.val >= WATER_GOAL).length;
+
+  const Bar = ({ val, max, goal, color }) => {
+    const pct = val / max;
+    const goalPct = goal / max;
+    return (
+      <div style={{ position: "relative", height: 80, display: "flex", alignItems: "flex-end" }}>
+        <div style={{ width: "100%", height: `${pct * 100}%`, background: val >= goal ? "#7EE8A2" : color, borderRadius: "4px 4px 0 0", minHeight: val > 0 ? 4 : 0, transition: "height .5s" }} />
+        <div style={{ position: "absolute", bottom: `${goalPct * 100}%`, left: 0, right: 0, borderTop: `1.5px dashed ${color}`, opacity: 0.4 }} />
+      </div>
+    );
+  };
+
+  return (
+    <div style={{ padding: "24px 20px 110px" }}>
+      <h2 style={{ fontSize: 22, fontWeight: 700, color: "#fff", marginBottom: 24 }}>近7日統計</h2>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 24 }}>
+        {[["平均熱量", `${avgCal} kcal`, "#FFB347", `${calDays}/7 天達標`], ["平均喝水", `${avgWater} ml`, "#64B4FF", `${waterDays}/7 天達標`]].map(([label, val, color, sub]) => (
+          <div key={label} style={{ background: "rgba(255,255,255,.05)", borderRadius: 16, padding: "16px 14px" }}>
+            <div style={{ color: "rgba(255,255,255,.5)", fontSize: 12, marginBottom: 6 }}>{label}</div>
+            <div style={{ color, fontWeight: 700, fontSize: 18 }}>{val}</div>
+            <div style={{ color: "rgba(255,255,255,.3)", fontSize: 11, marginTop: 4 }}>{sub}</div>
+          </div>
+        ))}
+      </div>
+
+      {[
+        { title: "🔥 每日熱量 (kcal)", data: calData, max: maxCal, goal: CALORIE_GOAL, color: "#FFB347", goalLabel: `目標 ${CALORIE_GOAL} kcal` },
+        { title: "💧 每日喝水 (ml)", data: waterData, max: maxWater, goal: WATER_GOAL, color: "#64B4FF", goalLabel: `目標 ${WATER_GOAL} ml` },
+      ].map(({ title, data, max, goal, color, goalLabel }) => (
+        <div key={title} style={{ background: "rgba(255,255,255,.04)", borderRadius: 18, padding: "18px", marginBottom: 16 }}>
+          <div style={{ color, fontSize: 14, fontWeight: 600, marginBottom: 16 }}>{title}</div>
+          <div style={{ display: "flex", gap: 6, alignItems: "flex-end" }}>
+            {data.map(d => (
+              <div key={d.date} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+                <div style={{ fontSize: 9, color, minHeight: 12, textAlign: "center" }}>{d.val > 0 ? d.val : ""}</div>
+                <Bar val={d.val} max={max} goal={goal} color={color} />
+                <div style={{ fontSize: 10, color: "rgba(255,255,255,.4)" }}>{fmt(d.date).replace(/\d+月/, "").replace("日", "")}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{ fontSize: 10, color: "rgba(255,255,255,.3)", marginTop: 8 }}>虛線 = {goalLabel}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab] = useState("home");
+  const [records, setRecords] = useState(() => load("foodRecords", []));
+  const [water, setWater] = useState(() => load("waterRecords", []));
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0a0d14", color: "#fff", maxWidth: 430, margin: "0 auto", position: "relative", overflowX: "hidden" }}>
+      <div style={{ paddingTop: 10 }}>
+        {tab === "home" && <HomeTab records={records} water={water} setTab={setTab} />}
+        {tab === "food" && <FoodTab records={records} setRecords={setRecords} />}
+        {tab === "water" && <WaterTab water={water} setWater={setWater} />}
+        {tab === "stats" && <StatsTab records={records} water={water} />}
+      </div>
+      <TabBar tab={tab} setTab={setTab} />
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+
+<script>
+// ── PWA: Service Worker ──────────────────────────────────
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js')
+      .then(r => console.log('SW registered'))
+      .catch(e => console.log('SW error', e));
+  });
+}
+
+// ── PWA: Install Banner ──────────────────────────────────
+let deferredPrompt = null;
+const banner = document.getElementById('install-banner');
+const installBtn = document.getElementById('install-btn');
+const dismissBtn = document.getElementById('dismiss-btn');
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  banner.classList.add('show');
+});
+
+installBtn.addEventListener('click', async () => {
+  if (!deferredPrompt) return;
+  deferredPrompt.prompt();
+  const { outcome } = await deferredPrompt.userChoice;
+  deferredPrompt = null;
+  banner.classList.remove('show');
+});
+
+dismissBtn.addEventListener('click', () => {
+  banner.classList.remove('show');
+});
+
+window.addEventListener('appinstalled', () => {
+  banner.classList.remove('show');
+  deferredPrompt = null;
+});
+</script>
+</body>
+</html>
